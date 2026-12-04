@@ -1,6 +1,10 @@
-# KiGAD — AI assistant for KiCad PCB and live schematic editors
+# KiGAD — Use your AI agent to design in KiCad
 
-A persistent AI agent for KiCad 10 on Windows, making one more profession obsolete. Ask which pads on a net still need routing, have it place a footprint or route a track, then run KiCad’s design-rule check. Review proposed edits from the PCB editor’s chat panel.
+Open your project folder in Codex, Claude Code, or another local agent. KiGAD lets it inspect and edit the live board in KiCad 10 on Windows. Open a board in the PCB Editor and ask for a routing check.
+
+> Use KiGAD. Check which board I have open, show me which pads still need routing, and run the design-rule check. What should I fix first?
+
+For the first session, enable **Settings → Local MCP server** in the PCB plugin and register it with your agent. For work on an unsaved schematic, connect to the separate schematic server in KiGAD-host. [Connect your PCB agent](#claude-code-and-other-mcp-clients) · [Connect to the live schematic](docs/schematic-live.md#local-schematic-mcp-server)
 
 **Other plugins in the GAD family**
 
