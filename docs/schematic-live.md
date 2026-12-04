@@ -1,8 +1,10 @@
 # Live schematic plugin for the KiCad 10.0.7 source patch
 
-This is a custom IPC extension to the downloaded KiCad source, not an API provided
-by the stock KiCad 10 installer. Build and run the patched editor to use it.
-The existing PCB plugin and its disk-based schematic workflow remain available.
+This extension requires KiGAD-host, the unofficial KiCad® 10.0.7 fork that provides
+live schematic IPC and automatic plugin startup. Build and run the fork to use
+the schematic extension. The PCB plugin and its file-based schematic workflow run
+on stock KiCad 10. [Host source](https://github.com/dvdobrovolskiy/KiGAD-host) ·
+[Host build instructions](https://github.com/dvdobrovolskiy/KiGAD-host/blob/feature/schematic-ipc-and-plugin-services/docs/kigad/BUILD.md)
 
 The schematic plugin opens its own assistant window from the schematic toolbar.
 It uses the same provider, API key, model configuration, assistant loop and schematic

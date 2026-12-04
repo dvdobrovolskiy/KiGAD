@@ -6,19 +6,18 @@ A persistent AI agent for KiCad 10 on Windows, making one more profession obsole
 
 [AutoGAD for AutoCAD](https://github.com/dvdobrovolskiy/AutoGAD) · [FreeGAD for FreeCAD](https://github.com/dvdobrovolskiy/FreeGAD) · [ArchiGAD for Archicad](https://github.com/dvdobrovolskiy/ArchiGAD) · [RevitGAD for Revit](https://github.com/dvdobrovolskiy/RevitGAD)
 
-Download the PCB package from the [latest release](https://github.com/dvdobrovolskiy/KiGAD/releases/latest) and open **Plugin and Content Manager → Install from File** in KiCad. For the patched schematic editor, extract the separate schematic ZIP into your KiCad 10 user `plugins` directory. Its top-level folder is `com.kigad.schematic`.
+**PCB editing on stock KiCad 10.** Download the PCB package from the
+[latest KiGAD release](https://github.com/dvdobrovolskiy/KiGAD/releases/latest) and open
+**Plugin and Content Manager → Install from File**. This plugin also works with saved schematic files.
 
-Live schematic support for the **custom KiCad 10.0.7 full-suite build** is in
-[docs/schematic-live.md](docs/schematic-live.md). Run `install-full.ps1` to install
-both the PCB and schematic extensions. The schematic assistant includes a local
-MCP server (port 7714), live unsaved-sheet editing, native undo and explicit sheet
-reconnection. With the background-startup patch, MCP starts when KiCad loads the
-plugin; no floating assistant window is required. Closing chat leaves MCP running,
-and exiting KiCad stops it. PCB MCP remains on port 7713. Open **Settings → Local
-schematic MCP server**, then **MCP connection** for the registration command.
+**Live schematic editing requires KiGAD-host**, our unofficial fork of KiCad® 10.0.7.
+It lets KiGAD read unsaved changes on the open sheet, apply edits with native Undo, and start
+the optional local MCP server when KiCad opens. [KiGAD-host source and build instructions](https://github.com/dvdobrovolskiy/KiGAD-host)
 
-The stock-KiCad limitations and file-based schematic workflow described below
-apply to the normal PCB plugin. The custom schematic extension uses live IPC.
+Build and launch the modified host, enable KiCad’s IPC API, and extract the schematic ZIP from
+the KiGAD release into your KiCad 10 user `plugins` directory. Its top-level folder is
+`com.kigad.schematic`. From a source checkout, `install-full.ps1` installs both extensions.
+For sheet reconnection and local MCP setup, see the [live schematic guide](docs/schematic-live.md).
 
 by Dmitriy Dobrovolskiy · https://github.com/dvdobrovolskiy/KiGAD · Free, AGPL-3.0
 
@@ -31,10 +30,9 @@ docked in the PCB editor.
 Backed by the Claude API (`claude-opus-5-5` by default) — or any OpenAI-compatible API (OpenAI, OpenRouter, a
 local server) — with a tool-use loop over the **live** board.
 
-Developed and tested on KiCad 10.0 / Windows. The panel lives in the PCB editor, where KiCad has a scripting
-API: board edits are live and undoable. KiCad has no API for the schematic editor yet (the IPC API gets one in
-KiCad 11), so the schematic is read through `kicad-cli` and edited **in its files**, with KiCad itself checking
-every edit — see *Working with the schematic* below.
+On stock KiCad 10 for Windows, the PCB panel applies board edits live with native Undo. It reads
+saved schematics through `kicad-cli` and edits their files, with KiCad checking each edit.
+See *Working with the schematic* below for this file-based workflow.
 
 ## What the AI can do inside KiCad
 
