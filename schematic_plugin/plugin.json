@@ -1,0 +1,25 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.kigad.schematic",
+  "name": "KiGAD Schematic",
+  "description": "Live schematic assistant and local MCP server for the KiGAD-patched KiCad 10.0.7 suite",
+  "runtime": {"type": "python", "min_version": "3.10"},
+  "actions": [{
+    "identifier": "start-background",
+    "name": "Start KiGAD schematic MCP",
+    "description": "Start the configured local MCP server without an assistant window",
+    "run-at-startup": true,
+    "show-button": false,
+    "scopes": [],
+    "entrypoint": "background.py"
+  }, {
+    "identifier": "open-assistant",
+    "name": "KiGAD Schematic",
+    "description": "Inspect and edit the displayed schematic with native undo",
+    "show-button": true,
+    "scopes": ["schematic"],
+    "entrypoint": "main.py",
+    "icons-light": ["kigad/resources/kigad.png"],
+    "icons-dark": ["kigad/resources/kigad_dark.png"]
+  }]
+}

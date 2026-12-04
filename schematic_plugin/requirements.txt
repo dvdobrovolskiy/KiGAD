@@ -1,0 +1,4 @@
+# Tested together for the standalone schematic IPC service on Windows.
+protobuf==7.36.2
+pynng==0.9.0
+wxPython==4.3.2
