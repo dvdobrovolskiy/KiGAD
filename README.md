@@ -4,6 +4,21 @@ Open your project folder in Codex, Claude Code, or another local agent. KiGAD le
 
 > Use KiGAD. Check which board I have open, show me which pads still need routing, and run the design-rule check. What should I fix first?
 
+## Eight agents place and route an STM32 board
+
+<a href="https://github.com/dvdobrovolskiy/KiGAD/releases/download/v1.0.5/KiGAD-Pulse-32-8-agents.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo/pulse-32-still.webp">
+    <img src="docs/demo/pulse-32.webp" width="960" alt="Eight colored pointers place components and route copper tracks between the STM32G071 and 32 LED channels in KiCad.">
+  </picture>
+</a>
+
+Eight scripted MCP sessions work on the same board in real time. They place 70 footprints and route 236 track segments with two vias. KiCad’s unrouted count drops from 111 to zero.
+
+The colored pointers follow each agent’s work in a modified KiCad PCB Editor. [Download the 52-second video (MP4, 1080p, 60 fps)](https://github.com/dvdobrovolskiy/KiGAD/releases/download/v1.0.5/KiGAD-Pulse-32-8-agents.mp4)
+
+## Try it with your agent
+
 For the first session, enable **Settings → Local MCP server** in the PCB plugin and register it with your agent. For work on an unsaved schematic, connect to the separate schematic server in KiGAD-host. [Connect your PCB agent](#claude-code-and-other-mcp-clients) · [Connect to the live schematic](docs/schematic-live.md#local-schematic-mcp-server)
 
 **Other plugins in the GAD family**
