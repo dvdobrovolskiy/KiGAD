@@ -3,7 +3,7 @@
 import threading
 import wx
 
-from . import config, mcp, schematic_mcp
+from . import client, config, mcp, schematic_mcp
 from .agent import Agent
 
 
@@ -44,6 +44,8 @@ class SchematicWindow(wx.Frame):
         self.reconnect.Bind(wx.EVT_BUTTON, self.on_reconnect)
         self.Bind(wx.EVT_CLOSE, self.on_close)
         if self.service is None:
+            from .activity_view import ActivityView
+            self.activity = ActivityView(self, document=mcp.current_document)
             schematic_mcp.attach(self.backend, lambda: {"config": self.agent.cfg, "confirm": self.confirm})
         self.apply_mcp()
 
@@ -60,6 +62,7 @@ class SchematicWindow(wx.Frame):
         layout = wx.BoxSizer(wx.VERTICAL)
         layout.Add(wx.StaticText(dialog, label="Schematic MCP: " + mcp.status_text(cfg)), 0, wx.ALL, 8)
         layout.Add(wx.StaticText(dialog, label="MCP runs in the background while KiCad is open. Closing chat keeps it running."), 0, wx.ALL, 8)
+        layout.Add(wx.StaticText(dialog, label="Use %s with mcpToken from config.json. Claude Code example:" % mcp.url(cfg)), 0, wx.ALL, 8)
         command = wx.TextCtrl(dialog, value=mcp.register_command(cfg), style=wx.TE_MULTILINE | wx.TE_READONLY)
         layout.Add(command, 1, wx.EXPAND | wx.ALL, 8)
         copy = wx.Button(dialog, label="Copy connection command")
@@ -108,13 +111,42 @@ class SchematicWindow(wx.Frame):
             return
         mcp.chat_busy = True
         cfg = self.agent.cfg
-        dialog = wx.Dialog(self, title="KiGAD settings", size=(540, 480))
+        dialog = wx.Dialog(self, title="KiGAD settings", size=(540, 540))
         layout = wx.BoxSizer(wx.VERTICAL)
         provider = wx.Choice(dialog, choices=["Anthropic", "OpenAI-compatible"])
         provider.SetSelection(1 if cfg.is_openai else 0)
         model = wx.TextCtrl(dialog, value=cfg.model)
         url = wx.TextCtrl(dialog, value=cfg.openai_base_url)
         key = wx.TextCtrl(dialog, style=wx.TE_PASSWORD)
+        def switch_provider(event):
+            key.Clear()
+            model.SetValue(cfg.openai_model if provider.GetSelection() else cfg.anthropic_model)
+        provider.Bind(wx.EVT_CHOICE, switch_provider)
+
+        def check(testing):
+            selected = config.PROVIDER_OPENAI if provider.GetSelection() else config.PROVIDER_ANTHROPIC
+            root = config.normalize_base_url(url.GetValue())
+            if provider.GetSelection():
+                problem = client.provider_checks.endpoint_problem(root)
+                if problem:
+                    wx.MessageBox(problem, "API settings", wx.OK | wx.ICON_WARNING, dialog)
+                    return False
+            changed = provider.GetSelection() and root != cfg.openai_base_url
+            typed = config.clean_key(key.GetValue())
+            active = typed or cfg.key_for(selected)[0]
+            if not testing and (not active or not (typed or changed or selected != cfg.provider or model.GetValue().strip() != cfg.model)):
+                return True
+            if active and changed and not typed and wx.MessageBox(
+                    "Send the stored key to the changed API root?\n" + root, "API settings",
+                    wx.YES_NO | wx.NO_DEFAULT, dialog) != wx.YES:
+                return False
+            ok, msg = client.verify_api_key(active, selected, root, model=model.GetValue().strip(),
+                                            workspace_id=cfg.workspace_id)
+            if testing:
+                wx.MessageBox(msg, "Model check", wx.OK | (wx.ICON_INFORMATION if ok else wx.ICON_WARNING), dialog)
+                return ok
+            return ok or wx.MessageBox(msg + "\n\nSave unverified settings?", "Model check",
+                                       wx.YES_NO | wx.NO_DEFAULT, dialog) == wx.YES
         for label, field in [("Provider", provider), ("Model", model),
                              ("OpenAI-compatible base URL", url), ("New API key (blank keeps stored key)", key)]:
             layout.Add(wx.StaticText(dialog, label=label), 0, wx.LEFT | wx.TOP, 8)
@@ -125,28 +157,40 @@ class SchematicWindow(wx.Frame):
         auto = wx.CheckBox(dialog, label="Auto-approve edits (chat and schematic MCP)")
         auto.SetValue(cfg.auto_approve)
         layout.Add(enabled, 0, wx.ALL, 8)
+        visual = wx.CheckBox(dialog, label="Visual editing — follow MCP inspections and edits")
+        visual.SetValue(cfg.visual_editing)
+        layout.Add(visual, 0, wx.ALL, 8)
         layout.Add(wx.StaticText(dialog, label="Schematic MCP port (PCB uses 7713)"), 0, wx.LEFT, 8)
         layout.Add(port, 0, wx.LEFT, 8)
         telemetry = wx.CheckBox(dialog, label="Collect anonymous usage data")
         telemetry.SetValue(cfg.telemetry)
         layout.Add(telemetry, 0, wx.ALL, 8)
         layout.Add(auto, 0, wx.ALL, 8)
+        test = wx.Button(dialog, label="Test provider and model")
+        test.Bind(wx.EVT_BUTTON, lambda event: check(True))
+        layout.Add(test, 0, wx.LEFT, 8)
         layout.Add(dialog.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.ALL | wx.ALIGN_RIGHT, 8)
         dialog.SetSizer(layout)
+        dialog.SetMinSize(dialog.ClientToWindowSize(layout.GetMinSize()))
+        dialog.Fit()
         try:
-            if dialog.ShowModal() == wx.ID_OK:
+            while dialog.ShowModal() == wx.ID_OK:
+                if not check(False):
+                    continue
                 selected = config.PROVIDER_OPENAI if provider.GetSelection() else config.PROVIDER_ANTHROPIC
                 config.save_settings(provider=selected,
-                                     model=model.GetValue() if selected == config.PROVIDER_ANTHROPIC else None,
-                                     openai_model=model.GetValue() if selected == config.PROVIDER_OPENAI else None,
+                                     model=model.GetValue().strip() if selected == config.PROVIDER_ANTHROPIC else None,
+                                     openai_model=model.GetValue().strip() if selected == config.PROVIDER_OPENAI else None,
                                      openai_base_url=url.GetValue(),
                                      schematic_mcp=enabled.GetValue(), schematic_mcp_port=port.GetValue(),
+                                     visual_editing=visual.GetValue(),
                                      auto_approve=auto.GetValue(), telemetry=telemetry.GetValue())
                 if key.GetValue().strip():
                     config.save_api_key(key.GetValue(), provider=selected, base_url=url.GetValue())
                 self.agent.set_config(config.Config.load())
                 self.agent.reset(self.backend.ref)
                 self.apply_mcp()
+                break
         finally:
             dialog.Destroy()
             mcp.chat_busy = False

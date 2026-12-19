@@ -47,6 +47,18 @@ plugin are installed separately and share the provider/key/model settings.
 
 ## Local schematic MCP server
 
+**Visual editing** defaults on and shares the PCB preference. The server tells connected
+agents to submit one logical edit at a time. A colored badge identifies each connection
+and shows the active operation, even when the chat window is hidden. On Windows the
+foreground editor gets a small sheet preview with the location of each inspected or
+changed item. Pass `refs` to `get_schematic_layout` to focus the preview on those symbols.
+
+The bridge exposes sheet coordinates and a revision-checked commit. KiGAD reads a
+consistent snapshot and previews up to 48 items. It traces edits after KiCad accepts
+the entire UUID diff. Each approved sheet request remains one native Undo step.
+Use `agent_name` to distinguish agents sharing a connection, and read `get_context`
+again after a sheet reconnect.
+
 With the background-startup KiCad patch, the loaded plugin starts its background
 process automatically when KiCad starts (project manager or standalone editor).
 The MCP listener starts when **Local schematic MCP server** is enabled in KiGAD

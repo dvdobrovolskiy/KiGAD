@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Dmitriy Dobrovolskiy dima@dobrovolskiy.com
 
 """KiGAD - AI assistant embedded in the KiCad PCB editor (Claude or any OpenAI-compatible API)."""
-__version__ = "1.0.3"
+__version__ = "1.0.5"
 
 try:
     import pcbnew as _pcbnew

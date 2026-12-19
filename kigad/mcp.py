@@ -1,17 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Dmitriy Dobrovolskiy dima@dobrovolskiy.com
 
-"""Local MCP server: lets Claude Code (or any MCP client) drive the running KiCad PCB editor through the
-same tools the chat uses, plus save_board. Speaks the Streamable HTTP transport (JSON-RPC 2.0 over POST,
-plain JSON replies, no sessions) on 127.0.0.1 only, behind a bearer token that lives in config.json. One
-tool call runs at a time, always on the GUI thread and - for board edits - inside the same undo step
-mechanism as the chat; the write tools still show the confirmation dialog unless auto-approve is on.
-Stdlib only (http.server), like the rest of the plugin. Same server as FreeGAD's and AutoGAD's; KiGAD
-listens on port 7713 so all three CADs can run together.
-
-Register once (the Claude Code button in the panel shows and copies this line):
-  claude mcp add --transport http kigad http://127.0.0.1:7713/mcp --header "Authorization: Bearer ..."
-"""
+"""Authenticated local MCP transport shared by the PCB and schematic adapters."""
+import copy
 import hmac
 import json
 import os
@@ -20,7 +11,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config as config_mod
-from . import log
+from . import log, mcp_activity
 
 PROTOCOL_VERSION = "2025-06-18"
 ENDPOINT = "/mcp"
@@ -40,7 +31,7 @@ INSTRUCTIONS = (
     "rules) and get_schematic for the circuit. Units are millimetres and degrees, Y grows downward. Tools that "
     "change the board (sync_from_schematic, place_footprints, set_board_outline, add_tracks, autoroute, add_zone, "
     "delete_*, run_python, edit_schematic, save_board, ...) show the user a confirmation dialog inside KiCad unless "
-    "auto-approve is on; a declined call returns 'User declined'. Board edits are single undo steps in the editor; "
+    "auto-approve is on; a declined call returns 'User declined'. Visual placement and routing can require several undo steps. "
     "schematic edits change the files (the user reloads the sheet with File > Revert). Only one call runs at a "
     "time, and calls are refused while the user is chatting with KiGAD in KiCad. Verify with take_screenshot, "
     "get_net and run_drc. The board is not saved unless you call save_board."
@@ -57,9 +48,11 @@ _main_call = None            # callable(fn) that runs fn on the GUI thread and r
 _env_factory = None          # callable() -> env dict for tools.execute
 _instructions = INSTRUCTIONS
 _server_name = SERVER_NAME
-_gate = threading.Lock()     # one tool call at a time
-_in_flight = 0
-_in_flight_lock = threading.Lock()
+activity = mcp_activity.Activity()
+_visual = True
+_post = None
+_document = None
+_adapter = None
 chat_busy = False            # set by the chat while a turn runs: tool calls from outside are refused meanwhile
 
 
@@ -78,8 +71,30 @@ def last_error():
 
 def call_in_flight():
     """True while a tool call from a client is executing (the chat waits for it)."""
-    with _in_flight_lock:
-        return _in_flight > 0
+    with activity.changed:
+        return bool(activity.calls)
+
+
+def try_start_chat():
+    global chat_busy
+    with activity.changed:
+        if chat_busy or activity.calls:
+            return False
+        chat_busy = True
+        return True
+
+
+def current_document():
+    return _document() if _document else None
+
+
+def visual_editing():
+    return _visual
+
+
+def active_agent():
+    with activity.changed:
+        return activity.calls[0].row["agent"] if activity.calls else None
 
 
 def url(cfg=None):
@@ -102,10 +117,13 @@ def status_text(cfg):
 
 
 def init(main_call=None, env_factory=None, tool_list=None, executor=None,
-         instructions=INSTRUCTIONS, server_name=SERVER_NAME):
+         instructions=INSTRUCTIONS, server_name=SERVER_NAME, post=None, document=None, adapter=None):
     """Called once from the GUI thread before start: how to reach that thread and how to build a tool
     environment. Without a bridge (tests) tools run on the socket thread."""
     global _main_call, _env_factory, _tools, _executor, _instructions, _server_name
+    global _post, _document, _adapter, _visual
+    _post, _document, _adapter = post, document, adapter
+    _visual = True
     _main_call = main_call
     _env_factory = env_factory
     _tools = tool_list
@@ -118,6 +136,8 @@ def apply(cfg):
     """Start, stop or restart to match the saved settings."""
     if cfg is None:
         return
+    global _visual
+    _visual = getattr(cfg, "visual_editing", True)
     if not cfg.mcp:
         stop()
         return
@@ -165,6 +185,7 @@ def stop():
     if srv is None:
         return
     _server = None
+    activity.stop()
     _port = 0
     try:
         srv.shutdown()
@@ -213,6 +234,10 @@ def _default_env():
             "confirm": ui.confirm_dialog, "commit": committer.run}
 
 
+def environment():
+    return (_env_factory or _default_env)()
+
+
 def execute(name, inp):
     """Run one tool on the current thread (the caller hops to the GUI thread). Returns (content, is_error)
     with `content` in the MCP shape."""
@@ -221,7 +246,7 @@ def execute(name, inp):
         from . import tools
         if pcbnew.GetBoard() is None:
             return _text("Error: no board is open in the KiCad PCB editor."), True
-        env = (_env_factory or _default_env)()
+        env = environment()
         if name == "save_board":
             result = _save_board(env, inp)
         else:
@@ -281,29 +306,44 @@ def _run_on_main(fn):
     return _main_call(fn) if _main_call else fn()
 
 
-def call_tool(name, args):
-    """Execute one tool for a client: gate, busy check, GUI-thread hop, log. Returns the MCP result object."""
-    global _in_flight
-    with _in_flight_lock:
-        if chat_busy:
-            return {"content": _text("Error: KiGAD chat is busy - retry when that turn finishes."),
-                    "isError": True}
-        _in_flight += 1
-    t0 = time.time()
+def call_tool(name, args, sid=None, request=None, alias=None):
+    """Hold ownership across all host steps, including the time between commits."""
+    started = time.monotonic()
+    args = dict(args or {})
+    alias = args.pop("agent_name", None) or alias
     try:
-        with _gate:
-            if chat_busy:
-                content, err = _text("Error: KiGAD chat is busy - retry later."), True
+        identity = current_document()
+        with activity.admit(sid, request, alias, name, lambda: chat_busy) as ticket:
+            visual = _visual
+
+            def invoke(fn):
+                def checked():
+                    if visual != _visual:
+                        raise RuntimeError("Visual editing changed. Reinspect before retrying.")
+                    if _document:
+                        if identity != _document():
+                            raise RuntimeError("Document changed. Read get_context first.")
+                        activity.bind(ticket, identity, name in ("get_context", "reconnect_current_sheet"))
+                    return fn()
+                return ticket.invoke(lambda: _run_on_main(checked), _post)
+
+            if visual and _adapter:
+                content, err = _adapter(name, args, ticket, invoke)
             else:
-                content, err = _run_on_main(lambda: _executor(name, dict(args or {})))
+                content, err = invoke(lambda: _executor(name, args))
+            if _document and not err and (identity is None or name in ("get_context", "reconnect_current_sheet")):
+                activity.bind(ticket, _document(), True)
+            if content and content[0].get("text", "").startswith("User declined"):
+                ticket.row["outcome"] = "Declined"
+            elif err:
+                ticket.row["outcome"] = "Error"
     except Exception as ex:
         content, err = _text("Error: %s" % ex), True
-    finally:
-        with _in_flight_lock:
-            _in_flight -= 1
-    ms = int((time.time() - t0) * 1000)
+    ms = int((time.monotonic() - started) * 1000)
     log.write("MCP: %s %s (%d ms)" % (name, "failed" if err else "ok", ms))
-    out = {"content": content}
+    out = {"content": list(content)}
+    if _visual:
+        out["content"].extend(_text(mcp_activity.GUIDANCE))
     if err:
         out["isError"] = True
     return out
@@ -319,7 +359,7 @@ def _result(id_, result):
     return {"jsonrpc": "2.0", "id": id_, "result": result}
 
 
-def dispatch(msg):
+def dispatch(msg, sid=None, alias=None):
     """One JSON-RPC request (not a notification) -> response object."""
     id_ = msg.get("id")
     method = msg.get("method")
@@ -330,17 +370,33 @@ def dispatch(msg):
                              "capabilities": {"tools": {"listChanged": False}},
                              "serverInfo": {"name": "KiGAD" if _server_name == SERVER_NAME else _server_name,
                                             "version": __version__},
-                             "instructions": _instructions})
+                             "instructions": _instructions + " Use a consistent agent_name on a shared connection."
+                                + (" " + mcp_activity.GUIDANCE if _visual else "")})
+    if method == "kigad/status":
+        with activity.changed:
+            return _result(id_, {"visual_editing": _visual, "chat_busy": chat_busy,
+                                 "call_in_flight": bool(activity.calls),
+                                 "queued_calls": sum(not c.started for c in activity.calls),
+                                 "active_tool": activity.calls[0].tool if activity.calls else None,
+                                 "agents": [{k: row[k] for k in ("agent", "state", "color")}
+                                            for row in activity.rows()]})
     if method == "ping":
         return _result(id_, {})
     if method == "tools/list":
-        return _result(id_, {"tools": _tools or []})
+        tools = copy.deepcopy(_tools or [])
+        for tool in tools:
+            props = tool["inputSchema"].setdefault("properties", {})
+            props["agent_name"] = {"type": "string", "description": "Stable display name for this agent."}
+            if _visual and tool["name"] in ("place_footprints", "add_tracks", "edit_schematic", "run_python",
+                                            "delete_items", "delete_tracks", "get_footprint"):
+                tool["description"] = mcp_activity.GUIDANCE + " " + tool["description"]
+        return _result(id_, {"tools": tools})
     if method == "tools/call":
         name = prm.get("name")
         if not isinstance(name, str) or not _known(name):
             return _error(id_, -32602, "unknown tool: %s" % name)
         args = prm.get("arguments") if isinstance(prm.get("arguments"), dict) else {}
-        return _result(id_, call_tool(name, args))
+        return _result(id_, call_tool(name, args, sid, id_, alias))
     return _error(id_, -32601, "method not found: %s" % method)
 
 
@@ -386,8 +442,11 @@ class _Handler(BaseHTTPRequestHandler):
         if self.headers.get("Origin") is not None:
             self._reply(403, "cross-origin requests are not accepted")
             return False
+        if self.server is not _server:
+            self._reply(503, "MCP listener stopped")
+            return False
         if not _authorized(self.headers.get("Authorization")):
-            self._reply(401, "missing or wrong bearer token (see the Claude Code button in the KiGAD panel)",
+            self._reply(401, "missing or wrong bearer token (see MCP connection in KiGAD)",
                         extra={"WWW-Authenticate": "Bearer"})
             return False
         return True
@@ -398,7 +457,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         if self._gatekeep():
-            self._reply(200, "")                  # no sessions: nothing to end
+            if self._read_body() is None:
+                return self._reply(400, "bad request")
+            sid = self.headers.get("Mcp-Session-Id")
+            if not activity.valid(sid):
+                return self._reply(404, "MCP session expired")
+            if sid:
+                activity.disconnect(sid)
+            self._reply(200, "")
 
     def do_POST(self):
         if not self._gatekeep():
@@ -417,11 +483,24 @@ class _Handler(BaseHTTPRequestHandler):
                                                "batches are not supported" if isinstance(node, list) else "invalid request")),
                         "application/json")
             return
+        sid = self.headers.get("Mcp-Session-Id")
+        alias = self.headers.get("X-KiGAD-Agent")
+        params = node.get("params") if isinstance(node.get("params"), dict) else {}
+        if self.server is not _server:
+            return self._reply(503, "MCP listener stopped")
+        if not activity.valid(sid):
+            return self._reply(404, "MCP session expired")
+        if node.get("method") == "notifications/cancelled" and params.get("requestId") is not None:
+            activity.cancel(sid, params["requestId"])
         if node.get("id") is None or node.get("method") is None:
             self._reply(202, "")                  # notifications and client responses get no body
             return
         try:
-            resp = dispatch(node)
+            resp = dispatch(node, sid, alias)
+            if node.get("method") == "initialize":
+                info = params.get("clientInfo")
+                sid = activity.connect(alias or (info.get("name") if isinstance(info, dict) else None))
+                return self._reply(200, json.dumps(resp), "application/json", {"Mcp-Session-Id": sid})
         except Exception as ex:
             resp = _error(node.get("id"), -32603, "internal error: %s" % ex)
         self._reply(200, json.dumps(resp, ensure_ascii=False), "application/json")

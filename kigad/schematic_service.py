@@ -89,6 +89,7 @@ class Instance:
 
 class ParentProcess:
     def __init__(self, pid):
+        self.pid = pid
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self.kernel.OpenProcess.restype = wintypes.HANDLE
@@ -124,6 +125,8 @@ class Service:
         self.pending = set()
         self.listener = Listener(instance.address, family="AF_PIPE", authkey=instance.authkey)
         schematic_mcp.attach(self.backend, lambda: {"config": self.cfg, "confirm": self.confirm})
+        from .activity_view import ActivityView
+        self.activity = ActivityView(self.owner, getattr(parent, "pid", None), mcp.current_document)
         mcp.apply(schematic_mcp.settings(self.cfg))
         threading.Thread(target=self.control_loop, name="KiGAD-control", daemon=True).start()
         self.timer = wx.Timer(app)

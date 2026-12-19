@@ -68,6 +68,7 @@ def schemas():
                ("sheet", "string", "Schematic sheet path substring, e.g. '/power/'."),
                ("side", "string", "'F' or 'B'."),
                ("net", "string", "Only footprints with a pad on this net."),
+               ("offset", "integer", "Skip matching footprints for paging."),
                ("limit", "integer", "Max footprints to return (default 150).")]),
 
         _tool("get_footprint",
@@ -99,6 +100,7 @@ def schemas():
               [("net", "string", "Exact net name."),
                ("layer", "string", "Copper layer, e.g. 'F.Cu'."),
                ("region", "array", "[x1, y1, x2, y2] in mm; items with an end point inside are listed.", _NUMBERS),
+               ("offset", "integer", "Skip matching track items for paging."),
                ("limit", "integer", "Max items (default 200).")]),
 
         _tool("get_zones", "Copper zones and rule areas (keep-outs): net, layers, priority, fill state, bbox, id."),
@@ -558,6 +560,7 @@ def t_list_footprints(inp, env):
     side = (inp.get("side") or "").upper()[:1]
     net = inp.get("net")
     limit = int(inp.get("limit") or 150)
+    offset = max(0, int(inp.get("offset") or 0))
     out, total = [], 0
     for fp in context.footprints_sorted(board):
         b = context.fp_brief(fp)
@@ -570,9 +573,12 @@ def t_list_footprints(inp, env):
         if net and not any(p.GetNetname() == net for p in fp.Pads()):
             continue
         total += 1
-        if len(out) < limit:
+        if total > offset and len(out) < limit:
             out.append(b)
-    return _j({"count": total, "listed": len(out), "footprints": out})
+    result = {"count": total, "listed": len(out), "footprints": out}
+    if out and total > offset + len(out):
+        result["next_offset"] = offset + len(out)
+    return _j(result)
 
 
 def t_get_footprint(inp, env):
@@ -630,6 +636,7 @@ def t_get_tracks(inp, env):
     net, layer, region = inp.get("net"), inp.get("layer"), inp.get("region")
     lid = _cu_layer(board, layer) if layer else None
     limit = int(inp.get("limit") or 200)
+    offset = max(0, int(inp.get("offset") or 0))
     out, total = [], 0
     for t in board.GetTracks():
         if net and t.GetNetname() != net:
@@ -640,9 +647,12 @@ def t_get_tracks(inp, env):
         if region and not (context.in_box(t.GetStart(), region) or context.in_box(t.GetEnd(), region)):
             continue
         total += 1
-        if len(out) < limit:
-            out.append(context.track_info(t))
-    return _j({"count": total, "listed": len(out), "items": out})
+        if total > offset and len(out) < limit:
+            out.append(context.uuid_of(t) if env.get("plan_steps") else context.track_info(t))
+    result = {"count": total, "listed": len(out), "items": out}
+    if out and total > offset + len(out):
+        result["next_offset"] = offset + len(out)
+    return _j(result)
 
 
 def t_get_zones(inp, env):
@@ -1248,6 +1258,23 @@ def t_sync_from_schematic(inp, env):
     return _j(result)
 
 
+def _place(fp, it):
+    side = (it.get("side") or "").upper()[:1]
+    if side in ("F", "B") and side != context.fp_side(fp):
+        rot = fp.GetOrientationDegrees()
+        _flip(fp)
+        if "rot" not in it:
+            fp.SetOrientationDegrees(rot)
+    if "x" in it or "y" in it:
+        p = fp.GetPosition()
+        fp.SetPosition(pcbnew.VECTOR2I(context.nm(it["x"]) if "x" in it else p.x,
+                                       context.nm(it["y"]) if "y" in it else p.y))
+    if "rot" in it:
+        fp.SetOrientationDegrees(float(it["rot"]))
+    if "locked" in it:
+        fp.SetLocked(bool(it["locked"]))
+
+
 def t_place_footprints(inp, env):
     board = _board(env)
     items = inp.get("items") or []
@@ -1270,25 +1297,15 @@ def t_place_footprints(inp, env):
             (it.get("side") or old["side"])))
     if not plan:
         raise ValueError("None of the references exist: " + _j(errors))
+    if env.get("plan_steps"):
+        return {"steps": [("place", context.uuid_of(fp), it, context.fp_brief(fp)) for fp, it in plan],
+                "errors": errors, "preview": lines}
     if not _confirm(env, "Place %d footprints" % len(plan), "\n".join(lines)):
         return "User declined the placement."
 
     def work():
         for fp, it in plan:
-            side = (it.get("side") or "").upper()[:1]
-            if side in ("F", "B") and side != context.fp_side(fp):
-                rot = fp.GetOrientationDegrees()
-                _flip(fp)
-                if "rot" not in it:
-                    fp.SetOrientationDegrees(rot)
-            if "x" in it or "y" in it:
-                p = fp.GetPosition()
-                fp.SetPosition(pcbnew.VECTOR2I(context.nm(it["x"]) if "x" in it else p.x,
-                                               context.nm(it["y"]) if "y" in it else p.y))
-            if "rot" in it:
-                fp.SetOrientationDegrees(float(it["rot"]))
-            if "locked" in it:
-                fp.SetLocked(bool(it["locked"]))
+            _place(fp, it)
 
     _commit(env, work)
     refs = [fp.GetReference() for fp, _ in plan]
@@ -1416,6 +1433,12 @@ def t_add_tracks(inp, env):
         bottom = _cu_layer(board, lay[1]) if len(lay) > 1 else None
         vjobs.append((net, pos, context.nm(dia), context.nm(drill), top, bottom))
         lines.append("via %s at %s, %.2f/%.2f mm" % (net.GetNetname(), at, dia, drill))
+    if env.get("plan_steps"):
+        steps = [("track", net.GetNetname(), lid, w, (a.x, a.y), (b.x, b.y))
+                 for net, lid, w, pts in jobs for a, b in zip(pts, pts[1:]) if (a.x, a.y) != (b.x, b.y)]
+        steps.extend(("via", net.GetNetname(), (pos.x, pos.y), dia, drill, top, bottom)
+                     for net, pos, dia, drill, top, bottom in vjobs)
+        return {"steps": steps, "preview": lines}
     if not _confirm(env, "Add %d tracks, %d vias" % (len(jobs), len(vjobs)), "\n".join(lines)):
         return "User declined the routing."
 
@@ -1493,6 +1516,9 @@ def t_delete_tracks(inp, env):
         return _j({"deleted": 0, "note": "No track or via matches."})
     n_vias = sum(1 for t in victims if t.GetClass() == "PCB_VIA")
     touched = sorted({t.GetNetname() for t in victims}, key=context.natural)
+    if env.get("plan_steps"):
+        return {"steps": [("delete", context.uuid_of(t), t.GetClass()) for t in victims],
+                "preview": ["Delete %d tracks and vias on %s" % (len(victims), ", ".join(touched))]}
     if not _confirm(env, "Delete tracks", "Delete %d track segments and %d vias.\nNets: %s" % (
             len(victims) - n_vias, n_vias, ", ".join(touched[:80]))):
         return "User declined the deletion."
@@ -1624,6 +1650,9 @@ def t_delete_items(inp, env):
             errors[u] = "no track, zone or graphic with this id"
     if not victims:
         raise ValueError("Nothing to delete: " + _j(errors))
+    if env.get("plan_steps"):
+        return {"steps": [("delete", context.uuid_of(t), t.GetClass()) for t in victims],
+                "errors": errors, "preview": lines}
     if not _confirm(env, "Delete %d items" % len(victims), "\n".join(lines)):
         return "User declined the deletion."
 

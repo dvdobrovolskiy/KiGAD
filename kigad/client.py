@@ -22,7 +22,7 @@ import urllib.request
 from .provider_messages import (_map_effort, _translate_message, _translate_response,
                                 _translate_usage, anthropic_messages)
 from . import transport
-from . import config as config_mod
+from . import config as config_mod, provider_checks
 
 API_URL = "https://api.anthropic.com/v1/messages"
 MODELS_URL = "https://api.anthropic.com/v1/models"
@@ -34,8 +34,6 @@ WORKSPACE_HINT = ("This key is not tied to one workspace, so Anthropic needs to 
 API_VERSION = "2023-06-01"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 TIMEOUT_S = 600
-RETRY_STATUSES = (429, 500, 502, 503, 504, 529)
-MAX_RETRIES = 2
 
 
 class ApiError(Exception):
@@ -71,12 +69,9 @@ def _http_error(e):
         txt = e.read().decode("utf-8", "replace")
     except Exception:
         txt = str(e)
-    retry_after = None
-    try:
-        retry_after = float(e.headers.get("retry-after"))
-    except Exception:
-        pass
-    return ApiError(e.code, txt, retry_after)
+    error = ApiError(e.code, txt, e.headers.get("Retry-After") if e.headers else None)
+    error.rejected = True
+    return error
 
 
 def _post(url, headers, body, timeout=TIMEOUT_S):
@@ -228,6 +223,8 @@ def _read_sse(resp, on_text, on_thinking, cancel):
             status = 529 if err.get("type") == "overloaded_error" else 500
             raise ApiError(status, json.dumps({"error": err}))
     msg["content"] = [blocks[i] for i in sorted(blocks)]
+    if not blocks and not msg["stop_reason"]:
+        raise ApiError(200, "Missing Messages stream content")
     return msg
 
 
@@ -309,16 +306,21 @@ class ClaudeClient:
                 except urllib.error.HTTPError as e:
                     raise _http_error(e)
             except ApiError as e:
-                if e.status == 400 and adapted < 4 and self._adapt(e):
+                if getattr(e, "rejected", False) and e.status == 400 and adapted < 4 and self._adapt(e):
                     adapted += 1
+                    provider_checks.retrying()
                     continue
-                if e.status in RETRY_STATUSES and attempt < MAX_RETRIES and not started[0]:
+                wait = provider_checks.retry_wait(e.status, e.body, e.retry_after)
+                if getattr(e, "rejected", False) and wait is not None and not attempt and not started[0]:
                     attempt += 1
-                    _sleep(min(e.retry_after or (2 ** attempt), 30), cancel)
+                    _sleep(wait, cancel)
+                    provider_checks.retrying()
                     continue
                 if e.status in (400, 404) and "workspace" in str(e).lower():
-                    raise Exception("Claude %s\n\n%s (Settings.)" % (e, WORKSPACE_HINT)) from None
-                raise Exception("Claude " + str(e)) from None
+                    e.args = ("Claude %s\n\n%s (Settings.)" % (e, WORKSPACE_HINT),)
+                    raise
+                e.args = ("Claude " + str(e),)
+                raise
 
 
 # ------------------------------------------------------------------ OpenAI-compatible
@@ -549,7 +551,7 @@ class OpenAIClient:
             body["stream_options"] = {"include_usage": True}     # token counts in the last chunk
         return body
 
-    def _adapt(self, low, streamed):
+    def _adapt(self, low, streamed, original_tokens=None):
         """A 400 that names a parameter this server does not take: stop sending it. True = worth another try."""
         if streamed and re.search(r"\bstream", low):
             self.stream = False
@@ -564,7 +566,7 @@ class OpenAIClient:
         if not self.no_reasoning and ("reasoning" in low or "thinking" in low):
             self.no_reasoning = True
             return True
-        if "max_tokens" in low or "max_completion_tokens" in low:
+        if (original_tokens is None or original_tokens == self.use_max_tokens) and ("max_tokens" in low or "max_completion_tokens" in low):
             self.use_max_tokens = not self.use_max_tokens
             return True
         return False
@@ -576,6 +578,7 @@ class OpenAIClient:
             # OpenRouter app attribution: lists KiGAD on openrouter.ai rankings / model "Apps" tabs
             headers["HTTP-Referer"] = "https://dobrovolskiy.com/work/kigad"
         adapted, attempt = 0, 0
+        original_tokens = self.use_max_tokens
         while True:
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
@@ -605,7 +608,8 @@ class OpenAIClient:
                         # not streaming, or a server that ignores "stream" and answers in one piece
                         body_text = resp.read().decode("utf-8", "replace")
                         streamed_body = body_text.lstrip().startswith("data:")
-                        out = _translate_response(_parse_chat_reply(body_text, resp.status, text_cb if streamed_body else None))
+                        reply = _parse_chat_reply(body_text, resp.status, text_cb if streamed_body else None)
+                        out = _translate_response(provider_checks.chat_reply(reply, ApiError))
                         if not streamed_body:       # the agent prints nothing itself: hand the text over now
                             for b in out.get("content") or []:
                                 if b.get("type") == "text" and b.get("text"):
@@ -616,14 +620,18 @@ class OpenAIClient:
             except ApiError as e:
                 low = str(e).lower()
                 # Compatible servers differ in which parameters they accept; adapt and retry once each.
-                if e.status == 400 and adapted < 4 and self._adapt(low, stream):
+                if getattr(e, "rejected", False) and e.status == 400 and adapted < 4 and self._adapt(low, stream, original_tokens):
                     adapted += 1
+                    provider_checks.retrying()
                     continue
-                if e.status in RETRY_STATUSES and attempt < MAX_RETRIES and not started[0]:
+                wait = provider_checks.retry_wait(e.status, e.body, e.retry_after)
+                if getattr(e, "rejected", False) and wait is not None and not attempt and not started[0]:
                     attempt += 1
-                    _sleep(min(e.retry_after or (2 ** attempt), 30), cancel)
+                    _sleep(wait, cancel)
+                    provider_checks.retrying()
                     continue
-                raise Exception(self.api + " " + str(e)) from None
+                e.args = (self.api + " " + str(e),)
+                raise
 
 
 def make_client(cfg):
@@ -643,51 +651,10 @@ def list_workspaces(api_key, timeout=20):
         return []
 
 
-def verify_api_key(api_key, provider=config_mod.PROVIDER_ANTHROPIC, base_url=None, timeout=20, workspace_id=None):
-    """Cheap key check: GET /models. Returns (ok, message) - the message says what the server said."""
-    api_key = config_mod.clean_key(api_key)
-    if not api_key:
-        return False, "The key is empty."
-    if not api_key.isascii():
-        odd = sorted({c for c in api_key if not c.isascii()})[:5]
-        return False, ("The key contains characters that cannot be part of an API key (%s) - "
-                       "copy it again from the provider's page." % " ".join("U+%04X" % ord(c) for c in odd))
-    if config_mod.normalize_provider(provider) == config_mod.PROVIDER_OPENAI:
-        url = config_mod.normalize_base_url(base_url or config_mod.DEFAULT_OPENAI_BASE_URL) + "/models"
-        req = urllib.request.Request(url, method="GET")
-        req.add_header("Authorization", "Bearer " + api_key)
-    else:
-        req = urllib.request.Request(MODELS_URL + "?limit=1", method="GET")
-        req.add_header("x-api-key", api_key)
-        req.add_header("anthropic-version", API_VERSION)
-        if config_mod.clean_key(workspace_id):
-            req.add_header(WORKSPACE_HEADER, config_mod.clean_key(workspace_id))
-    try:
-        with transport.urlopen(req, timeout=timeout, header_timeout=None) as resp:
-            resp.read()
-        return True, "API key accepted."
-    except urllib.error.HTTPError as e:
-        said = ""
-        try:
-            body = e.read().decode("utf-8", "replace")
-            err = json.loads(body).get("error")
-            said = (err.get("message") if isinstance(err, dict) else err) or ""
-        except Exception:
-            pass
-        host = urllib.parse.urlsplit(req.full_url).netloc
-        if e.code in (400, 404) and "workspace" in str(said).lower():
-            if config_mod.clean_key(workspace_id):
-                return False, "Anthropic does not accept this workspace ID for this key: %s" % str(said)[:200]
-            return False, WORKSPACE_HINT
-        said = (" The server said: %s" % str(said)[:200]) if said else ""
-        if e.code in (401, 403):
-            return False, "API key rejected by %s (HTTP %d).%s" % (host, e.code, said)
-        if e.code in (404, 405) and config_mod.normalize_provider(provider) == config_mod.PROVIDER_OPENAI:
-            return False, ("Could not verify the key - %s does not exist. The base URL is probably not the API "
-                           "address (it usually ends with /v1)." % req.full_url)
-        if e.code == 400 and not said:
-            return False, ("%s rejected the request as malformed (HTTP 400). The key probably picked up an "
-                           "invisible character - copy it again from the provider's page." % host)
-        return False, "Unexpected HTTP %d from %s while verifying the key.%s" % (e.code, host, said)
-    except Exception as ex:
-        return False, "Could not reach the API: %s" % ex
+def verify_api_key(api_key, provider=config_mod.PROVIDER_ANTHROPIC, base_url=None, timeout=15, workspace_id=None, model=None):
+    """Check catalog metadata without starting a conversation."""
+    key = config_mod.clean_key(api_key)
+    if not key.isascii():
+        return False, "Invalid API key character " + next("U+%04X" % ord(c) for c in key if not c.isascii())
+    root = config_mod.normalize_base_url(base_url or config_mod.DEFAULT_OPENAI_BASE_URL)
+    return provider_checks.verify(key, provider, root, model, timeout, workspace_id, WORKSPACE_HINT)

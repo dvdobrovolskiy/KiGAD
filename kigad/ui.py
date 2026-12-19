@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Dmitriy Dobrovolskiy dima@dobrovolskiy.com
 
 """wxPython UI: chat panel (docked in the PCB editor or floating), settings dialog (provider, API key,
-model, ...), Claude Code dialog, memory dialog, confirmation dialog. Same layout and behaviour as FreeGAD's panel."""
+model, ...), MCP connection dialog, memory dialog, confirmation dialog. Same layout and behaviour as FreeGAD's panel."""
 import base64
 import io
 import os
@@ -173,7 +173,7 @@ class SettingsDialog(wx.Dialog):
         self.show_cb.Bind(wx.EVT_CHECKBOX, self.on_show)
         key_row.Add(self.show_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 6)
         self.test_btn = wx.Button(self, label="Test", style=wx.BU_EXACTFIT)
-        self.test_btn.SetToolTip("Check the key (the one typed here, or the stored one) against the API - costs no tokens")
+        self.test_btn.SetToolTip("Check provider, API root and advertised model support without generating a response")
         self.test_btn.Bind(wx.EVT_BUTTON, self.on_test)
         key_row.Add(self.test_btn, 0, wx.LEFT, 6)
         self.remove_btn = wx.Button(self, label="Remove", style=wx.BU_EXACTFIT)
@@ -272,12 +272,13 @@ class SettingsDialog(wx.Dialog):
         self.telemetry.SetValue(cfg.telemetry)
         self.dock = wx.CheckBox(self, label="Dock the chat inside the PCB editor window (applies when reopened)")
         self.dock.SetValue(cfg.dock_panel)
-        self.mcp = wx.CheckBox(self, label="Local MCP server for Claude Code (%s)" % mcp_mod.url(cfg))
+        self.mcp = wx.CheckBox(self, label="Local MCP server (%s)" % mcp_mod.url(cfg))
         self.mcp.SetValue(cfg.mcp)
-        self.mcp.SetToolTip("Lets Claude Code (or any MCP client) on this PC use the KiGAD tools on the open board. "
-                            "Loopback only, protected by a token from config.json; edits still ask for confirmation "
-                            "unless auto-approve is on. The Claude Code button shows the one-line registration command.")
-        for cb in (self.fallbacks, self.thinking, self.auto, self.dock, self.mcp, self.telemetry):
+        self.mcp.SetToolTip("Use the local URL and mcpToken from config.json with your MCP client.")
+        self.visual = wx.CheckBox(self, label="Visual editing — follow MCP inspections and edits one object at a time")
+        self.visual.SetValue(cfg.visual_editing)
+        self.visual.SetToolTip("Placement, routing and deletion steps can require separate Undos.")
+        for cb in (self.fallbacks, self.thinking, self.auto, self.dock, self.mcp, self.visual, self.telemetry):
             outer.Add(cb, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         spent = metrics.spend_summary()
@@ -438,6 +439,15 @@ class SettingsDialog(wx.Dialog):
         self.key_status.SetForegroundColour(color)
         self.remove_btn.Enable(bool(key) and src == "config")
 
+    def _selected_model(self, provider):
+        return self.model.GetValue().strip() or (config_mod.DEFAULT_OPENAI_MODEL if provider == config_mod.PROVIDER_OPENAI else config_mod.DEFAULT_MODEL)
+
+    def _confirm_destination(self, provider):
+        if provider != config_mod.PROVIDER_OPENAI or self._base_url() == self.cfg.openai_base_url:
+            return True
+        message = "Send the stored API key to the changed endpoint?\n" + self._base_url()
+        return _ask(self, message)
+
     def _effective_key(self, p):
         """The key the dialog would use for a provider: typed here, else the stored / environment one."""
         typed = self._key() if p == self._current else (self._keys.get(p) or "")
@@ -448,7 +458,7 @@ class SettingsDialog(wx.Dialog):
         openai = provider == config_mod.PROVIDER_OPENAI
         base = self._base_url() if openai else None
         ws = "" if openai else self._workspace()
-        ok, m = llm.verify_api_key(key, provider, base, workspace_id=ws)
+        ok, m = llm.verify_api_key(key, provider, base, model=self._selected_model(provider), workspace_id=ws)
         if not ok and m == llm.WORKSPACE_HINT:
             found = llm.list_workspaces(key)
             if len(found) == 1:
@@ -459,7 +469,7 @@ class SettingsDialog(wx.Dialog):
                     if dlg.ShowModal() == wx.ID_OK:
                         self.workspace.SetValue(found[dlg.GetSelection()][0])
             if found and self._workspace():
-                ok, m = llm.verify_api_key(key, provider, base, workspace_id=self._workspace())
+                ok, m = llm.verify_api_key(key, provider, base, model=self._selected_model(provider), workspace_id=self._workspace())
         return ok, m
 
     # -- actions
@@ -473,10 +483,11 @@ class SettingsDialog(wx.Dialog):
         if p == config_mod.PROVIDER_OPENAI and not self._base_url().startswith("http"):
             self._say("Enter the base URL of the API first, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.")
             return
+        if not self._key() and not self._confirm_destination(p): return
         self._say("Checking…")
         wx.SafeYield(self, True)
         ok, m = self._verify(k, p)
-        self._say(("✔ %s works." % which) if ok else ("✖ %s: %s" % (which, m)))
+        self._say(m if ok else ("✖ %s: %s" % (which, m)))
 
     def on_remove(self, _e=None):
         p = self._prov()
@@ -502,37 +513,35 @@ class SettingsDialog(wx.Dialog):
             wx.MessageBox("Enter the base URL of the API, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.",
                           "KiGAD", wx.OK | wx.ICON_WARNING, self)
             return
-        # A custom base URL plus a key that is not Anthropic's: the user means the OpenAI-compatible server.
         typed = {prov: k for prov, k in self._keys.items() if k}
-        if (not openai and config_mod.is_custom_base_url(base) and typed.get(p)
-                and not config_mod.looks_like_anthropic_key(typed[p])):
-            typed[config_mod.PROVIDER_OPENAI] = typed.pop(p)
-            p, openai = config_mod.PROVIDER_OPENAI, True
-            self._models[p] = self._models.get(p) or config_mod.DEFAULT_OPENAI_MODEL
-            wx.MessageBox("Switched the provider to OpenAI-compatible: a base URL is set and the key is not an Anthropic key.",
-                          "KiGAD", wx.OK | wx.ICON_INFORMATION, self)
+        model = self._selected_model(p)
+        self._models[p] = model
+        if openai:
+            problem = llm.provider_checks.endpoint_problem(base)
+            if problem:
+                wx.MessageBox(problem, "KiGAD", wx.OK | wx.ICON_WARNING, self)
+                return
+        changed = (p in typed or p != self.cfg.provider or model != self.cfg.model or
+                   (openai and base != self.cfg.openai_base_url) or
+                   (not openai and self._workspace() != self.cfg.workspace_id))
+        active = self._effective_key(p)
+        if active and changed:
+            if p not in typed and not self._confirm_destination(p):
+                return
+            ok, message = self._verify(active, p)
+            if not ok:
+                message += "\n\nSave these unverified settings anyway?"
+                if not (_ask(self, message)):
+                    return
         for prov, k in typed.items():
             if prov == config_mod.PROVIDER_ANTHROPIC and not config_mod.looks_like_anthropic_key(k):
                 if not _ask(self, "The Anthropic key doesn't look like one (sk-ant-…). Save it anyway?"):
-                    return
-            if prov == p:        # the key that will be used right away: check it before saving
-                self._say("Checking the key…")
-                wx.SafeYield(self, True)
-                ok, m = self._verify(k, prov)
-                self._say(("✔ API key accepted." if ok else "✖ " + m))
-                if not ok and not _ask(self, m + "\n\nSave it anyway?"):
                     return
             try:
                 config_mod.save_api_key(k, prov, base_url=base if prov == config_mod.PROVIDER_OPENAI else None,
                                         keep_provider=True)
             except Exception as ex:
                 wx.MessageBox("Could not save the key:\n" + str(ex), "KiGAD", wx.OK | wx.ICON_ERROR, self)
-                return
-        if not typed.get(config_mod.PROVIDER_ANTHROPIC) and not openai and self._workspace() != self.cfg.workspace_id \
-                and self.cfg.key_for(p)[0]:
-            # only the workspace changed: check the stored key with it
-            ok, m = self._verify(self.cfg.key_for(p)[0], p)
-            if not ok and not _ask(self, m + "\n\nSave the workspace ID anyway?"):
                 return
         try:
             config_mod.save_workspace_id(self._workspace())
@@ -550,7 +559,7 @@ class SettingsDialog(wx.Dialog):
                                      script_timeout=self.script_timeout.GetValue(),
                                      dock_panel=self.dock.GetValue(),
                                      openai_prices=self._prices,
-                                     mcp=self.mcp.GetValue())
+                                     mcp=self.mcp.GetValue(), visual_editing=self.visual.GetValue())
         except Exception as ex:
             wx.MessageBox("Could not save settings:\n" + str(ex), "KiGAD", wx.OK | wx.ICON_ERROR, self)
             return
@@ -567,11 +576,21 @@ class SettingsDialog(wx.Dialog):
         self.EndModal(wx.ID_OK)
 
 
+_activity_view = None
+
+
 def apply_mcp(cfg):
     """Start / stop the local MCP server to match the settings (GUI thread; the server hops back here per call)."""
     try:
-        if mcp_mod._main_call is None:
-            mcp_mod.init(MainBridge().call)
+        global _activity_view
+        if cfg.mcp and (_activity_view is None or not _alive(_activity_view.owner)):
+            from .activity_view import ActivityView
+            from . import pcb_visual
+            frame = pcb_frame()
+            if frame is None:
+                raise RuntimeError("PCB editor window unavailable")
+            _activity_view = ActivityView(frame, document=pcb_visual.identity)
+            mcp_mod.init(post=wx.CallAfter, document=_activity_view.identity, adapter=pcb_visual.execute)
         mcp_mod.apply(cfg)
     except Exception:
         log.write("MCP server: " + traceback.format_exc(limit=6))
@@ -581,14 +600,14 @@ class McpDialog(wx.Dialog):
     """Status of the local MCP server and the one-line command that registers it in Claude Code."""
 
     def __init__(self, parent=None):
-        super().__init__(parent, title="KiGAD - Claude Code", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        super().__init__(parent, title="KiGAD - MCP connection", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         cfg = config_mod.Config.load()
         cmd = mcp_mod.register_command(cfg)
         lay = wx.BoxSizer(wx.VERTICAL)
         self.status = wx.StaticText(self, label="MCP server: " + mcp_mod.status_text(cfg))
         self.status.SetFont(self.status.GetFont().Bold())
         lay.Add(self.status, 0, wx.ALL, 10)
-        lay.Add(wx.StaticText(self, label="Register once in a terminal (the token is the only secret):"), 0, wx.LEFT | wx.RIGHT, 10)
+        lay.Add(wx.StaticText(self, label="Use %s with mcpToken from config.json. Claude Code example:" % mcp_mod.url(cfg)), 0, wx.LEFT | wx.RIGHT, 10)
         self.cmd = wx.TextCtrl(self, value=cmd, style=wx.TE_READONLY)
         self.cmd.SetFont(wx.Font(wx.FontInfo(9).Family(wx.FONTFAMILY_TELETYPE)))
         lay.Add(self.cmd, 0, wx.EXPAND | wx.ALL, 10)
@@ -613,7 +632,6 @@ class McpDialog(wx.Dialog):
         self.SetMinSize((660, -1))
         self.Fit()
         self.CentreOnParent()
-        self.on_copy()
 
     def on_copy(self, _e=None):
         try:
@@ -713,7 +731,7 @@ def confirm_dialog(title, text):
     if _session_auto_approve:
         return True
     parent = pcb_frame()
-    dlg = wx.Dialog(parent, title="KiGAD wants to: " + title, size=(720, 460),
+    dlg = wx.Dialog(parent, title=(mcp_mod.active_agent() or "KiGAD") + " — " + title, size=(720, 460),
                     style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
     lay = wx.BoxSizer(wx.VERTICAL)
     lay.Add(wx.StaticText(dlg, label="The assistant wants to apply this change to the board. Allow?"), 0, wx.ALL, 8)
@@ -826,7 +844,7 @@ class ChatPanel(wx.Panel):
         bar.Add(self.auto_cb, 0, wx.ALIGN_CENTER_VERTICAL)
         bar.AddStretchSpacer(1)
         for label, fn, tip in (("Settings", self.on_settings, "Provider, API key, model, effort, tokens, cache, MCP server"),
-                               ("Claude Code", self.on_mcp, "Let Claude Code drive this KiCad: status of the local MCP server and the registration command"),
+                               ("MCP connection", self.on_mcp, "Local MCP server status and client setup"),
                                ("Memory", self.on_memory, "View / edit what KiGAD remembers"),
                                ("Reset", self.on_reset, "Start a new conversation for this board")):
             b = wx.Button(self, label=label, style=wx.BU_EXACTFIT)
@@ -1165,7 +1183,7 @@ class ChatPanel(wx.Panel):
             self.append_system("No board is open in the PCB editor.")
             return
         if mcp_mod.call_in_flight():
-            self.append_system("Claude Code is running a tool through the MCP server - send the question again when it finishes.")
+            self.append_system("An MCP client is running a tool - send the question again when it finishes.")
             return
         cfg = reload_config()
         if not cfg.has_api_key:
@@ -1177,6 +1195,9 @@ class ChatPanel(wx.Panel):
                 self.append_system("Still no API key - the question was not sent. Open Settings, paste the key of the "
                                    "provider you use and Save.")
                 return
+        if not mcp_mod.try_start_chat():
+            self.append_system("Wait for the active MCP request to finish.")
+            return
         self.input.Clear()
         self.clear_attachments()
         self.refresh_board_label()
@@ -1199,7 +1220,6 @@ class ChatPanel(wx.Panel):
         self.render()
         self.send_btn.SetLabel("Stop")
         self.status.SetLabel("Thinking…")
-        mcp_mod.chat_busy = True       # an external tool call must not interleave with this turn
 
         ref = current_ref()
         agent = get_agent()

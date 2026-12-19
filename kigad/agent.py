@@ -17,7 +17,7 @@ import threading
 import time
 
 from . import client as llm
-from . import family_telemetry, history, memory, metrics, project, transport
+from . import family_telemetry, provider_checks, history, memory, metrics, project, transport
 
 PERSONA = (
     "You are KiGAD, an AI assistant embedded in the KiCad PCB editor. You help the user understand, review "
@@ -225,7 +225,7 @@ class Agent:
             self._drop_unanswered_prompt(s, prompt_index)
             output("\n\n_(stopped)_\n")
         except Exception as exc:
-            error = type(exc).__name__
+            error = "HTTP" + str(exc.status) if isinstance(exc, llm.ApiError) else type(exc).__name__
             self._drop_unanswered_prompt(s, prompt_index)
             raise
         finally:
@@ -275,11 +275,12 @@ class Agent:
                 thoughts["buf"] = (thoughts["buf"] + t)[-400:]
                 status("Thinking: " + " ".join(thoughts["buf"].split())[-110:])
 
-            with family_telemetry.api_call(m):
+            with provider_checks.request(m), family_telemetry.api_call(m):
                 with transport.budget(llm.TIMEOUT_S, self.cancel):
                     resp = self.client.create_message(s.system, s.history, self.tools,
                                                       on_text=on_text, on_thinking=on_thinking, cancel=self.cancel)
                 m.api(resp)
+                provider_checks.reply(m, resp)
 
             content = _usable_content(resp.get("content") or [])
             s.history.append({"role": "assistant", "content": copy.deepcopy(content)})
@@ -304,6 +305,7 @@ class Agent:
                         continue
                     status(f"Calling {tname}…")
                     emit(("\n" if emitted["any"] else "") + f"`[{tname}]`\n")
+                    m.diagnostics["phase"] = "tool"
                     t0 = time.time()
                     ok = True
                     try:
@@ -322,6 +324,7 @@ class Agent:
                         ok = False
                         tr = {"type": "tool_result", "tool_use_id": tid,
                               "content": f"Error: {ex}"[:MAX_TOOL_RESULT_CHARS], "is_error": True}
+                    m.diagnostics["phase"] = "response"
                     m.tool(tname, time.time() - t0, ok)
                     tool_results.append(tr)
 

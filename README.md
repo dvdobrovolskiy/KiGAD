@@ -72,10 +72,9 @@ See *Working with the schematic* below for this file-based workflow.
   - `delete_tracks`, `delete_items`, `search_footprints`, `get_library_footprint`, `focus`.
   - `run_python` — anything else through KiCad's `pcbnew` API (net classes and rules, silkscreen text,
     fields, teardrops, bulk edits), with helpers pre-bound.
-- **Every edit is a normal undo step.** Each tool call that changes the board shows a confirmation dialog
-  with the exact change (tick **Auto-approve** or click *Allow all this session* to skip the dialogs), is
-  recorded by KiCad as one undo step (`Ctrl+Z` takes it back) and marks the board modified. KiGAD never saves
-  the file — you do.
+- **Review board changes before applying them.** Unless auto-approval is enabled, KiGAD asks
+  for confirmation. Chat groups each board tool into one edit. Visual MCP editing can create
+  several Undo steps. Save your board in KiCad or explicitly request `save_board` through MCP.
 - **Remember** — notes saved with `remember` come back in later sessions: per-user notes (your fab house and
   its rules, favourite packages, track widths, how you like answers) and per-board notes (what the board is,
   constraints, decisions made). Boards are keyed by the UUID of the root schematic sheet, so notes survive
@@ -204,7 +203,7 @@ rendered, system notes centred), an input box (**Ctrl+Enter** sends; paste or dr
 | Button | Does |
 |---|---|
 | Settings | Provider and its API key (Test / Remove, workspace ID), model, base URL, model price, effort (`low`…`max`), max output tokens, prompt cache lifetime, script time limit, refusal fallback, thinking in the status line, auto-approve, docked / floating panel, local MCP server |
-| Claude Code | Status of the local MCP server and the one-line command that registers it in Claude Code (copied to the clipboard) |
+| MCP connection | Local server status, URL and a copyable Claude Code setup example |
 | Memory | What KiGAD remembers about this board and about you; delete / clear; clear chat history |
 | Reset | Forget the current chat and re-read the board on the next question |
 
@@ -244,15 +243,13 @@ substitute model it recommends instead of refusing (switch it off in Settings).
 
 ## Claude Code and other MCP clients
 
-KiGAD can also be driven from outside KiCad: it runs a local **MCP server** (Model Context Protocol,
-Streamable HTTP transport) that exposes every chat tool plus `save_board`. Claude Code in a terminal can
-then read the schematic, place, route, pour zones, run DRC and save the board that is open in the running
-PCB editor, and look at the screenshots to verify what it did. AutoGAD and FreeGAD have the same server, so
-one Claude Code session can move a design between the three CADs.
+KiGAD exposes the chat tools plus `save_board` to compatible local MCP clients. The
+PCB and live schematic listeners have separate switches and ports.
 
 1. **Settings → Local MCP server** (or `"mcp": true` in `config.json`), save. `kigad.log` records
    `MCP server listening on http://127.0.0.1:7713/mcp`.
-2. The **Claude Code** button shows and copies the registration line:
+2. Open **MCP connection** for the URL. Use `mcpToken` from `config.json` as the bearer
+   token. For Claude Code, the dialog offers a copyable setup command.
    ```
    claude mcp add --transport http kigad http://127.0.0.1:7713/mcp --header "Authorization: Bearer <token>"
    ```
@@ -262,25 +259,36 @@ one Claude Code session can move a design between the three CADs.
    to their pins and route VCC"* or *"run DRC on the board open in KiCad and fix the clearance errors"*. The
    tools act on the board that is **open** in the PCB editor.
 
-What applies:
-- **Loopback only, token required.** The server binds to 127.0.0.1, every request must carry the bearer
-  token from `config.json` (`mcpToken`, generated on first run), and requests with an `Origin` header are
-  refused, so a web page cannot reach it. Delete `mcpToken` from the file to get a new one (then register
-  again).
-- **The same confirmation dialogs and undo steps.** Tools that change the board pop *KiGAD wants to: …* in
-  KiCad unless Auto-approve is on, and each is one undo step; a declined call returns *User declined* to the
-  client. `save_board` always asks. Every call is logged in `kigad.log`.
-- **One thing at a time.** Calls run one after another on the GUI thread. While a chat turn runs in the
-  panel, calls from outside are refused with an error, and vice versa.
-- **Memory is shared** with the chat: `remember` / `forget` from Claude Code write the same notes.
-- `mcpPort` in `config.json` changes the port (default 7713; AutoGAD uses 7711 and FreeGAD 7712); if it
-  is busy, `kigad.log` says so and the **Claude Code** button shows the reason.
+### Following agent activity
 
-The server is `kigad/mcp.py` on the standard library's `http.server`. It answers `initialize`, `ping`,
-`tools/list` and `tools/call` with plain JSON (no SSE, no sessions, no batches), which is all Claude Code
-needs. It is off by default and, like everything else here, talks to nothing but the client on this PC.
+Each authenticated MCP initialization gets a colored **Connected** badge before any tool
+runs. Use a distinct `agent_name` on each call when several agents share one connection.
+An agent can also supply `X-KiGAD-Agent`. Names are display labels. Check the actual
+change in the approval dialog. Connection notices last up to two minutes, results 12 seconds.
+The badges appear while the editor is in the foreground. Chat can stay closed.
 
-## Memory and chat history
+**Settings → Visual editing** is on by default for both editors. Turn it off to restore
+ordinary batch execution. The shared setting is `visualEditing`. Existing clients receive
+guidance with tool results. The board and schematic listeners remain independently opt-in.
+
+- Footprint and track queries briefly highlight inspected items. Use `offset` and
+  `next_offset` to page through `list_footprints` and `get_tracks` in groups of up to 48.
+- `place_footprints`, `add_tracks`, `delete_tracks` and `delete_items` accept up to 48
+  visual steps per request. A track polyline is split into segments. One approval covers
+  the request. Completed changes remain after interruption and can take multiple Undos.
+- Other tasks such as autorouting, scripts, disk edits and zone fills keep their own
+  execution rules. The [live schematic](docs/schematic-live.md#local-schematic-mcp-server)
+  shows a sheet preview and preserves the native transaction for dependent operations.
+- Up to eight requests can be outstanding, with one active at a time. Waiting requests
+  expire after ten seconds. Check `get_context` after switching documents. A chat turn
+  excludes MCP tools and vice versa.
+
+The server accepts Streamable HTTP on loopback with a bearer token. It rejects browser
+Origin headers. Session-aware clients return the `Mcp-Session-Id` header and can use
+DELETE to disconnect. Stateless calls still work. `kigad/status` reports activity and
+visual mode. Change the PCB port with `mcpPort` in `config.json`.
+
+## Memory and chat history## Memory and chat history
 
 **Memory** lists and deletes notes. Files live in `%APPDATA%\KiGAD\memory\` (`user.json`,
 `boards\<key>.json`). The model decides what to save; you can also just tell it "remember that …" or
@@ -303,8 +311,8 @@ Anonymous telemetry is on by default. Clear **Collect anonymous usage data** in 
 
 ```
 kigad/plugin.py      KiCad action plugin (toolbar button) + Committer: board edits as undo steps
-kigad/ui.py          wxPython chat panel, settings (incl. API key) / Claude Code / memory / confirm dialogs, worker thread
-kigad/mcp.py         local MCP server (Streamable HTTP on http.server, loopback + bearer token) so Claude Code can use the tools
+kigad/ui.py          wxPython chat panel, settings (incl. API key) / MCP / memory / confirm dialogs, worker thread
+kigad/mcp.py         local MCP server (Streamable HTTP on http.server, loopback + bearer token) for compatible clients
 kigad/agent.py       tool-use loop, one conversation per board, prompt caching, append-only history
 kigad/client.py      raw HTTP clients: Anthropic Messages (streaming) and OpenAI-compatible (stdlib only)
 kigad/tools.py       tool schemas + executors (run on the GUI thread)
@@ -341,6 +349,11 @@ Three KiCad facts the code is built around (all found the hard way, see `tools.r
 
 ## Tests
 
+On Windows with KiCad 10 configured, run `python tools/smoke_pcb_visual.py` after building
+the PCM ZIP. It loads the packaged plugin in a hidden editor with a temporary profile and
+a copy of the bundled pic_programmer board. It checks agent presence, footprint highlights
+and two separate routing steps with native Undo. It prints the temporary directory for inspection.
+
 ```
 python tests\test_core.py                                              # offline unit tests, any Python
 "%ProgramFiles%\KiCad\10.0\bin\python.exe" tests\smoke_tools.py <copy>.kicad_pcb   # every tool, headless:
@@ -349,7 +362,7 @@ python tests\test_core.py                                              # offline
                                                                        #   scratch folder: netlist, ERC, undo, sync to PCB
 "%ProgramFiles%\KiCad\10.0\bin\python.exe" tests\smoke_ui.py <copy>.kicad_pcb      # chat panel with a scripted model
 "%ProgramFiles%\KiCad\10.0\bin\python.exe" tests\smoke_mcp.py <copy>.kicad_pcb     # MCP server over HTTP on a real board,
-                                                                       #   Settings / Claude Code dialogs built
+                                                                       #   Settings / MCP dialogs built
 "%ProgramFiles%\KiCad\10.0\bin\python.exe" tests\live_api.py <copy>.kicad_pcb      # one real, cheap API turn
 set KIGAD_SELFTEST=tests\gui_selftest.py & pcbnew.exe <copy>.kicad_pcb # inside the editor: docking, undo, DRC
                                                                        #   (also gui_design.py, gui_chat.py)
@@ -371,7 +384,7 @@ Run them on a **copy** of a project (KiCad's `share\kicad\demos\pic_programmer` 
   project footprint library table; assign a valid footprint in the schematic.
 - *The schematic editor still shows the old circuit* — schematic edits are made in the files: **File → Revert**
   in the Schematic Editor (see *Working with the schematic*).
-- Board edits the assistant made can be undone with normal **Undo** (each tool call is one step); schematic
+- Board edits the assistant made can be undone with normal **Undo** (visual editing may require several steps); schematic
   edits with "undo the last schematic change".
 
 ## License
@@ -381,3 +394,9 @@ AGPL-3.0-or-later. Copyright (C) 2026 Dmitriy Dobrovolskiy. See `LICENSE`; every
 ## Shared development
 
 Consult the [GAD runtime and synchronization workflow](../GAD/README.md) when changing providers, telemetry or another reusable controller.
+
+## Checking the model in Settings
+
+Use **Test** to check the selected provider and model against its catalog. This sends no chat prompt and cannot confirm generation credits. A private endpoint may hide its catalog or use a model alias. Verify the destination before sending a saved key.
+
+The client can retry a short rate limit or service overload once. It does not replay a partially received stream. With usage reporting enabled, diagnostics include the endpoint category, retry count, failure stage and failed request duration. These fields exclude keys, endpoint URLs and message text.

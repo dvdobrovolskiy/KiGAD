@@ -12,8 +12,9 @@
                       footer of each answer can show the money spent (OpenRouter reports the real cost instead)
     maxTokens, effort, fallbacks (Anthropic only), autoApprove
     stream            OpenAI-compatible replies are read as a stream (default true; false = one blocking reply)
-    mcp               local MCP server for Claude Code on/off (default off) | mcpPort (7713) | mcpToken  bearer
+    mcp               local PCB MCP server on/off (default off) | mcpPort (7713) | mcpToken  bearer
                       token, generated on first load (see mcp.py)
+    visualEditing     follow MCP reads and edits one object at a time (default on)
     cacheTtl          "5m" (default) or "1h" - lifetime of the Anthropic prompt cache
     showThinking      show the model's reasoning summaries in the chat (Anthropic)
     scriptTimeout     seconds a run_python script may take (0 = no limit)
@@ -176,6 +177,7 @@ def _template():
         "dockPanel": True,
         "stream": True,
         "mcp": False,
+        "visualEditing": True,
         "mcpPort": DEFAULT_MCP_PORT,
     }
 
@@ -248,7 +250,8 @@ class Config:
         self.keys_imported_from = None        # "FreeGAD" / "AutoGAD" when the keys came from there
         self.stream = True                    # OpenAI-compatible: streamed replies survive proxies that cut silent connections
         self.openai_prices = {}               # lower-case model id -> ModelPrice
-        self.mcp = False                      # local MCP server so Claude Code can drive KiCad (see mcp.py)
+        self.mcp = False
+        self.visual_editing = True
         self.mcp_port = DEFAULT_MCP_PORT
         self.mcp_token = ""                   # bearer token the client must send; generated on first load
         self.schematic_mcp = False
@@ -343,6 +346,7 @@ class Config:
         c.stream = bool(o.get("stream", True))
         c.openai_prices = _read_prices(o.get("openaiPrices"))
         c.mcp = bool(o.get("mcp", False))
+        c.visual_editing = o.get("visualEditing") is not False
         c.schematic_mcp = bool(o.get("schematicMcp", False))
         try:
             c.schematic_mcp_port = int(o.get("schematicMcpPort", 7714))
@@ -443,10 +447,12 @@ def clear_api_key(provider=None):
 def save_settings(provider=None, model=None, openai_model=None, openai_base_url=None, max_tokens=None,
                   effort=None, fallbacks=None, auto_approve=None, cache_ttl=None, show_thinking=None,
                   script_timeout=None, dock_panel=None, openai_prices=None, mcp=None, mcp_port=None,
-                  schematic_mcp=None, schematic_mcp_port=None, telemetry=None):
+                  schematic_mcp=None, schematic_mcp_port=None, telemetry=None, visual_editing=None):
     """Update any subset of the non-secret settings; None means "leave as is".
     openai_prices: {model id: ModelPrice} replaces the whole table."""
     o = _read_json() or _template()
+    if visual_editing is not None:
+        o["visualEditing"] = bool(visual_editing)
     if schematic_mcp is not None:
         o["schematicMcp"] = bool(schematic_mcp)
     if schematic_mcp_port is not None:

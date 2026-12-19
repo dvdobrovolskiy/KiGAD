@@ -140,7 +140,7 @@ def _selftest():
 
 
 def _start_mcp():
-    """Local MCP server for Claude Code, if enabled in Settings (needs the GUI thread and the wx app)."""
+    """Local MCP server, if enabled in Settings (needs the GUI thread and the wx app)."""
     try:
         from . import config, family_telemetry, ui
         cfg = config.Config.load()

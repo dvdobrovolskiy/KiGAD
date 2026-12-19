@@ -1,5 +1,7 @@
 """Exercise the real HTTP server with the live schematic backend and a fake editor."""
 import json
+import threading
+import time
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -26,14 +28,22 @@ def server():
         mcp.init()
 
 
-def rpc(method, params=None, token="test-token", origin=None):
+def rpc(method, params=None, token="test-token", origin=None, sid=None, http="POST", request_id=1):
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+    if sid:
+        headers["Mcp-Session-Id"] = sid
     if origin:
         headers["Origin"] = origin
-    request = urllib.request.Request(mcp.url(), data=json.dumps({"jsonrpc": "2.0", "id": 1,
-                                      "method": method, "params": params or {}}).encode(), headers=headers)
+    body = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
+    request = urllib.request.Request(mcp.url(), method=http, headers=headers,
+                                     data=None if http == "DELETE" else json.dumps(body).encode())
     with urllib.request.urlopen(request, timeout=5) as response:
-        return json.load(response)
+        if http == "DELETE" or request_id is None:
+            return response.status
+        data = json.load(response)
+        if method == "initialize":
+            data["sid"] = response.headers.get("Mcp-Session-Id")
+        return data
 
 
 def call(name, args=None):
@@ -112,3 +122,95 @@ def test_external_plugin_finds_stock_libraries(monkeypatch, tmp_path):
     assert libs._env("")["KICAD10_SYMBOL_DIR"] == str(symbols)
     monkeypatch.setenv("KICAD10_SYMBOL_DIR", "custom-library")
     assert libs._env("")["KICAD10_SYMBOL_DIR"] == "custom-library"
+
+
+def test_presence_guidance_and_delete(server):
+    info = {"clientInfo": {"name": "Codex"}}
+    one, two = rpc("initialize", info), rpc("initialize", info)
+    assert one["sid"] and one["sid"] != two["sid"]
+    assert "Visual editing is ON" in one["result"]["instructions"]
+    status = rpc("kigad/status")["result"]
+    assert status["visual_editing"] and not status["call_in_flight"]
+    assert len({a["color"] for a in status["agents"] if a["state"] == "Connected"}) == 2
+    tools = rpc("tools/list", sid=one["sid"])["result"]["tools"]
+    assert all("agent_name" in t["inputSchema"]["properties"] for t in tools)
+    args = {"name": "get_schematic_layout", "arguments": {"agent_name": "Power"}}
+    result = rpc("tools/call", args, sid=one["sid"])["result"]
+    assert "Visual editing is ON" in result["content"][-1]["text"]
+    assert any(r["agent"].startswith("Power") and r["action"].startswith("Inspect") and r["path"]
+               for r in mcp.activity.rows())
+    assert rpc(None, sid=two["sid"], http="DELETE") == 200
+    with pytest.raises(urllib.error.HTTPError) as error:
+        rpc("ping", sid=two["sid"])
+    assert error.value.code == 404
+    assert rpc("ping", sid=one["sid"])["result"] == {}
+
+
+def test_default_and_live_opt_out(server, tmp_path, monkeypatch):
+    monkeypatch.setenv("KIGAD_HOME", str(tmp_path))
+    assert config.Config.load().visual_editing
+    config._write({"mcp": True})
+    assert config.Config.load().visual_editing
+    sid = rpc("initialize")["sid"]
+    for enabled in (False, True):
+        config.save_settings(visual_editing=enabled)
+        config.save_settings(schematic_mcp=True, schematic_mcp_port=mcp.port())
+        cfg = config.Config.load()
+        assert cfg.visual_editing == enabled and cfg.mcp
+        cfg.mcp_token = "test-token"
+        mcp.apply(schematic_mcp.settings(cfg))
+        assert rpc("kigad/status", sid=sid)["result"]["visual_editing"] == enabled
+        result = rpc("tools/call", {"name": "get_context"}, sid=sid)["result"]
+        assert len(result["content"]) == (2 if enabled else 1)
+
+
+def test_cancel_pending_and_reject_switched_sheet(server):
+    backend, env = server
+    first = rpc("initialize")["sid"]
+    second = rpc("initialize")["sid"]
+    entered, finish = threading.Event(), threading.Event()
+
+    def hold(*args):
+        entered.set()
+        finish.wait(4)
+        return False
+
+    env["confirm"] = hold
+    results = {}
+    args = {"name": "edit_schematic", "arguments": {"remove_ids": [WIRE]}}
+
+    def run(key, sid):
+        results[key] = rpc("tools/call", args, sid=sid)["result"]
+
+    a = threading.Thread(target=run, args=("first", first))
+    b = threading.Thread(target=run, args=("second", second))
+    a.start()
+    try:
+        assert entered.wait(1)
+        b.start()
+        deadline = time.monotonic() + 2
+        while len(mcp.activity.calls) != 2 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert rpc("kigad/status")["result"]["queued_calls"] == 1
+        assert rpc("notifications/cancelled", {"requestId": 1}, sid=second, request_id=None) == 202
+    finally:
+        finish.set()
+        a.join(3)
+        b.join(3)
+    assert "declined" in results["first"]["content"][0]["text"].lower()
+    assert "stopped" in results["second"]["content"][0]["text"]
+    assert not backend.ipc.calls
+    env["confirm"] = lambda *a: True
+    backend.ipc.value.sheet_path = "/different/"
+    rpc("tools/call", {"name": "reconnect_current_sheet"}, sid=second)
+    assert "Document changed" in rpc("tools/call", args, sid=first)["result"]["content"][0]["text"]
+    assert not backend.ipc.calls
+
+
+def test_schematic_preview_keeps_checked_transaction(server):
+    backend, _ = server
+    reply = call("edit_schematic", {"texts": [{"text": "a", "at": [10, 10]}, {"text": "b", "at": [20, 20]}]})
+    assert not reply["result"].get("isError")
+    assert len(backend.ipc.calls) == 1 and len(backend.ipc.calls[0][2]) == 2
+    row = mcp.activity.rows()[0]
+    assert row["action"].startswith("Add text") and row["path"] and row["extent"][0] > 0

@@ -12,7 +12,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from . import __version__, config
+from . import __version__, config, provider_checks
 
 PLUGIN = config.PLUGIN_ID
 URL = "https://autocad.dobrovolskiy.com/api/v1/events/" + PLUGIN
@@ -111,6 +111,7 @@ def _clean_exit():
 
 
 def begin_turn(cfg, metrics, prompt_chars=0, host_version=None):
+    provider_checks.begin(cfg, metrics)
     if not getattr(cfg, "telemetry", False) or not _enabled():
         return
     try:
@@ -219,6 +220,7 @@ def turn(cfg, metrics, error=None, stopped=False):
     if not getattr(cfg, "telemetry", False):
         return
     session(cfg)
+    error = provider_checks.outcome(metrics, error, stopped)
     calls = getattr(metrics, "telemetry_calls", [])
     contexts = [call["in"] + call["cr"] + call["cw"] for call in calls]
     cpu_start = getattr(metrics, "telemetry_cpu_start", None)
@@ -235,7 +237,8 @@ def turn(cfg, metrics, error=None, stopped=False):
             "prompt_chars": getattr(metrics, "telemetry_prompt_chars", None),
             "cpu_ms": round((time.process_time() - cpu_start) * 1000) if cpu_start is not None else None,
             "tools": [{"name": t["name"], "ok": t["ok"]} for t in metrics.tools[:500]],
-            "error": error, "stop_reason": "cancelled" if stopped else None,
+            **getattr(metrics, "diagnostics", {}),
+            "error": error, "stop_reason": "cancelled" if stopped else getattr(metrics, "stop_reason", None),
             "fallback": metrics.fallback, "served_by": metrics.served_by,
             "cost_usd": metrics.cost_usd if metrics.cost_known else None,
         }, getattr(metrics, "telemetry_id", None))

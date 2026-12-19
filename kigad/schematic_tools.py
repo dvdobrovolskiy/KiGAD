@@ -5,6 +5,7 @@ import json
 import os
 
 from . import project, schedit, sexpr, symlibs
+from .mcp_activity import LIMIT
 
 PERSONA = """You are KiGAD, an assistant working in the live KiCad Schematic Editor.
 Use the provided tools to inspect and edit the displayed sheet, including unsaved changes.
@@ -130,6 +131,21 @@ class Backend:
             result = symlibs.describe(inp.get("symbol", ""), self.ref.dir)
         elif name == "get_schematic_layout":
             result = self._layout(refs=inp.get("refs"))
+            if "preview" in env:
+                wanted = {ref.lower() for ref in inp.get("refs") or ()}
+                for item in result["symbols"] + result["labels"] + result["texts"] + result["wires"]:
+                    if len(env["preview"]) >= LIMIT:
+                        break
+                    if wanted and item.get("ref", "").lower() not in wanted:
+                        continue
+                    if "start" in item:
+                        path = [item["start"], item["end"]]
+                    elif "at" in item:
+                        path = [item["at"][:2]]
+                    else:
+                        continue
+                    detail = item.get("ref") or ("Wire" if "start" in item else "Label" if "net" in item else "Text")
+                    env["preview"].append(("Inspect " + detail, path, result["paper_mm"]))
         elif name == "edit_schematic":
             snapshot = self._snapshot()
             live = LiveProject(snapshot)
@@ -145,6 +161,19 @@ class Backend:
                 if confirm is None or not confirm("Edit schematic", "\n".join(edit.lines)):
                     return "User declined the schematic edit."
             reply = self.ipc.apply(snapshot, sexpr.dump(live.root.tree), upserts, removals)
+            # IPC compares the original sheet and applies the entire UUID diff.
+            # Only publish the trace once the editor has accepted that exact diff.
+            if "preview" in env:
+                for uid in (upserts + removals)[:LIMIT]:
+                    node = after[uid] if uid in after else before[uid]
+                    try:
+                        at = sexpr.child(node, "at")
+                        pts = [at] if at else sexpr.children(sexpr.child(node, "pts") or [], "xy")
+                        path = [(float(pt[1]), float(pt[2])) for pt in pts]
+                        action = "Remove" if uid in removals else "Edit" if uid in before else "Add"
+                        env["preview"].append((action + " " + str(node[0]), path, live.root.paper()))
+                    except (TypeError, ValueError, IndexError):
+                        continue
             result = {"changed_items": reply.changed_items, "live": True,
                       "undo": "Ctrl+Z in the Schematic Editor", "saved": False,
                       "warnings": edit.warnings}

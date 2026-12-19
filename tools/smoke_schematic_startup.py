@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import secrets
 import socket
 import subprocess
 import sys
@@ -30,8 +31,9 @@ with socket.socket() as probe:
     probe.bind(("127.0.0.1", 0))
     port = probe.getsockname()[1]
 (temp / "kigad").mkdir()
+token = secrets.token_hex(16)
 (temp / "kigad/config.json").write_text(json.dumps({"schematicMcp": True, "schematicMcpPort": port,
-    "mcpToken": "startup-disposable-token", "autoApprove": True}), encoding="utf-8")
+    "mcpToken": token, "autoApprove": True, "telemetry": False}), encoding="utf-8")
 sheet = temp / "startup.kicad_sch"
 shutil.copyfile(workspace / "live-test/project.kicad_sch", sheet)
 original = sheet.read_bytes()
@@ -39,6 +41,7 @@ env = dict(os.environ, KICAD_CONFIG_HOME=str(temp / "config"), KICAD_DOCUMENTS_H
            KIGAD_HOME=str(temp / "kigad"), TEMP=str(temp), TMP=str(temp))
 env.pop("PYTHONHOME", None)
 env.pop("PYTHONPATH", None)
+env.pop("KIGAD_NO_REGISTER", None)
 startup = subprocess.STARTUPINFO()
 startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 startup.wShowWindow = 0
@@ -48,11 +51,20 @@ if not manager:
 editor = subprocess.Popen(command, env=env, startupinfo=startup)
 
 
+session = None
+
+
 def rpc(method, params=None):
+    global session
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+    if session:
+        headers["Mcp-Session-Id"] = session
     request = urllib.request.Request("http://127.0.0.1:%d/mcp" % port,
         data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer startup-disposable-token"})
-    with urllib.request.urlopen(request, timeout=5) as response:
+        headers=headers)
+    with urllib.request.urlopen(request, timeout=15) as response:
+        if method == "initialize":
+            session = response.headers.get("Mcp-Session-Id")
         return json.load(response)
 
 
@@ -66,13 +78,18 @@ try:
     deadline = time.monotonic() + 90
     while True:
         try:
-            info = rpc("initialize")["result"]
+            info = rpc("initialize", {"clientInfo": {"name": "Smoke"}})["result"]
             break
         except (urllib.error.URLError, ConnectionError):
             if time.monotonic() > deadline or editor.poll() is not None:
                 raise
             time.sleep(0.25)
     assert info["serverInfo"]["name"] == "kigad-schematic"
+    assert session and "Visual editing is ON" in info["instructions"]
+    status = rpc("kigad/status")["result"]
+    assert status["visual_editing"] and status["agents"][0]["state"] == "Connected"
+    assert not status["call_in_flight"]
+    print("PASS: visual editing on and agent connected before first tool.")
     assert rpc("tools/list")["result"]["tools"]
     if manager:
         result = rpc("tools/call", {"name": "get_context"})["result"]
