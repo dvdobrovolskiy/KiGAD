@@ -1,9 +1,9 @@
 # KiGAD — Use your AI agent to design in KiCad
 
-Open your project folder in Codex, Claude Code, or another local agent. KiGAD lets it inspect and edit the live board in KiCad 10 on Windows. Open a board in the PCB Editor and ask for a routing check.
-
-> Use KiGAD. Check which board I have open, show me which pads still need routing, and run the design-rule check. What should I fix first?
-
+1. Install extension
+2. Use any ai agent, claude, codex, deepseek, whatever. Prompt - connect to autocad with autogad`s local mcp server
+3. You good, agent will draw for you
+   
 As folks from KiCAD team struggle to add plugin system for schematics and we needed some more improvements current addon works only with slightly modified version of KiCAD. Sources and releases at https://github.com/dvdobrovolskiy/KiCAD
 
 ## Eight agents place and route an STM32 board
