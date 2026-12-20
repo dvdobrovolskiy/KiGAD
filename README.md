@@ -13,7 +13,7 @@ Open your project folder in Codex, Claude Code, or another local agent. KiGAD le
   </picture>
 </a>
 
-Eight scripted MCP sessions work on the same board in real time. They place 70 footprints and route 236 track segments with two vias. KiCad’s unrouted count drops from 111 to zero.
+Eight MCP sessions work on the same board in real time. They place 70 footprints and route 236 track segments with two vias. KiCad’s unrouted count drops from 111 to zero.
 
 The colored pointers follow each agent’s work in a modified KiCad PCB Editor. [Download the 52-second video (MP4, 1080p, 60 fps)](https://github.com/dvdobrovolskiy/KiGAD/releases/download/v1.0.5/KiGAD-Pulse-32-8-agents.mp4)
 
