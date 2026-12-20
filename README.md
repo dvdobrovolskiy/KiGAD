@@ -4,6 +4,8 @@ Open your project folder in Codex, Claude Code, or another local agent. KiGAD le
 
 > Use KiGAD. Check which board I have open, show me which pads still need routing, and run the design-rule check. What should I fix first?
 
+As folks from KiCAD team struggle to add plugin system for schematics and we needed some more improvements current addon works only with slightly modified version of KiCAD. Sources and releases at https://github.com/dvdobrovolskiy/KiCAD
+
 ## Eight agents place and route an STM32 board
 
 <a href="https://github.com/dvdobrovolskiy/KiGAD/releases/download/v1.0.5/KiGAD-Pulse-32-8-agents.mp4">
